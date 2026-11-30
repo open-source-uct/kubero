@@ -43,6 +43,13 @@ export interface IPipelinePhase {
   //apps: IApp[];
 }
 
+// Lo mínimo de una app que necesita la Vista general: sin variables de entorno
+// ni el resto de la definición.
+export interface IAppSummary {
+  name: string;
+  image: { repository?: string; tag?: string };
+}
+
 export interface IRegistry {
   host: string;
   username: string;

@@ -74,6 +74,17 @@ describe('PipelinesController', () => {
     expect(result).toEqual(['pipeline1', 'pipeline2']);
   });
 
+  it('returns the app summary of each pipeline when asked (Overview)', async () => {
+    const req = { user: mockJWT };
+    service.listPipelinesWithAppSummary = jest
+      .fn()
+      .mockResolvedValue({ items: [] });
+    await controller.getPipelines(req, 'summary');
+    expect(service.listPipelinesWithAppSummary).toHaveBeenCalledWith(
+      mockJWT.userGroups,
+    );
+  });
+
   it('should create a new pipeline if pipelineName is "new"', async () => {
     const dto: any = {
       pipelineName: 'pipeline1',

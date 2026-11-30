@@ -107,6 +107,80 @@ describe('PipelinesService', () => {
     });
   });
 
+  describe('listPipelinesWithAppSummary', () => {
+    const phase = (name: string, enabled = true) => ({
+      name,
+      enabled,
+      context: 'ctx',
+    });
+    const app = (namespace: string, name: string, extra: object = {}) => ({
+      metadata: { namespace, name },
+      spec: {
+        name,
+        image: { repository: `ghcr.io/x/${name}`, tag: 'latest' },
+        envVars: [{ name: 'SECRET', value: 'no-debe-salir' }],
+        ...extra,
+      },
+    });
+
+    beforeEach(() => {
+      // el usuario solo ve "uct-map" (la lista ya viene filtrada por equipo)
+      kubectl.getPipelinesList.mockResolvedValue({
+        items: [
+          {
+            spec: {
+              name: 'uct-map',
+              phases: [
+                phase('production'),
+                phase('test'),
+                phase('stage', false),
+              ],
+            },
+          },
+        ],
+      });
+      kubectl.listAppsInAllNamespaces = jest.fn().mockResolvedValue([
+        app('uct-map-production', 'frontend'),
+        app('uct-map-production', 'api'),
+        app('uct-map-test', 'api'),
+        app('roomies-test', 'ajena'), // de otro equipo
+      ]);
+    });
+
+    it('agrupa las apps por fase con una sola lista de apps', async () => {
+      const result = await service.listPipelinesWithAppSummary(['team']);
+      const phases = result.items[0].phases as any[];
+      expect(phases.map((p) => p.apps.map((a: any) => a.name))).toEqual([
+        ['frontend', 'api'],
+        ['api'],
+        [],
+      ]);
+      expect(phases[0].apps[0]).toEqual({
+        name: 'frontend',
+        image: { repository: 'ghcr.io/x/frontend', tag: 'latest' },
+      });
+      expect(kubectl.listAppsInAllNamespaces).toHaveBeenCalledTimes(1);
+      expect(kubectl.getPipelinesList).toHaveBeenCalledWith(['team']);
+      expect(kubectl.getPipeline).not.toHaveBeenCalled();
+    });
+
+    it('no incluye apps de pipelines ajenos ni las variables de entorno', async () => {
+      const json = JSON.stringify(
+        await service.listPipelinesWithAppSummary(['team']),
+      );
+      expect(json).not.toContain('ajena');
+      expect(json).not.toContain('no-debe-salir');
+      expect(json).not.toContain('envVars');
+    });
+
+    it('propaga el error de Kubernetes en vez de mostrar cero apps', async () => {
+      kubectl.listAppsInAllNamespaces.mockRejectedValue(new Error('boom'));
+      await expect(service.listPipelinesWithAppSummary()).rejects.toThrow(
+        'boom',
+      );
+    });
+  });
+
   describe('getPipelineWithApps', () => {
     it('should return pipeline with apps', async () => {
       kubectl.setCurrentContext.mockResolvedValue(undefined);

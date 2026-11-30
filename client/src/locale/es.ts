@@ -145,6 +145,18 @@ const messages = {
         platform: 'Plataforma Kubero',
       },
     },
+    pipelineUsage: {
+      title: 'Consumo por pipeline',
+      description: 'CPU y memoria que usa cada pipeline en este momento: sus apps, bases de datos y builds, en todas sus fases.',
+      sortBy: 'Ordenar por',
+      memory: 'Memoria',
+      cpu: 'CPU',
+      share: '{percent} del total',
+      showAll: 'Ver los {count} pipelines',
+      showLess: 'Ver solo los primeros {count}',
+      empty: 'Sin datos de consumo. Revisa que Prometheus esté disponible.',
+      openPipeline: 'Abrir pipeline {name}',
+    },
     charts: {
       appsByPipeline: 'Aplicaciones por pipeline',
       appsByPipelineDescription: 'Los diez pipelines con mayor cantidad de aplicaciones.',

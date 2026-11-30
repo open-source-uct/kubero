@@ -4,7 +4,12 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { IPipelineList, IPipeline } from './pipelines.interface';
+import {
+  IAppSummary,
+  IPipelineList,
+  IPipeline,
+  IPipelinePhase,
+} from './pipelines.interface';
 import { KubernetesService } from '../kubernetes/kubernetes.service';
 import { Buildpack } from '../config/buildpack/buildpack';
 import { IUser } from '../auth/auth.interface';
@@ -34,6 +39,56 @@ export class PipelinesService {
       ret.items.push(this.redactPipeline(pipeline.spec));
     }
     return ret;
+  }
+
+  // Para la Vista general: los pipelines que el usuario puede ver, con el
+  // nombre y la imagen de las apps de cada fase. Antes el panel pedía cada
+  // pipeline por separado (31 peticiones en la U), y cada una hacía 2 GET a
+  // Kubernetes más una lista de apps completas (manifiesto de Helm y
+  // variables de entorno incluidos) por fase. Aquí son la lista de pipelines,
+  // que está en caché, y una lista de apps por contexto.
+  public async listPipelinesWithAppSummary(
+    userGroups: string[] = [],
+  ): Promise<IPipelineList> {
+    const list = await this.listPipelines(userGroups);
+
+    const contexts = new Set<string>();
+    for (const pipeline of list.items) {
+      for (const phase of pipeline.phases ?? []) {
+        if (phase.enabled) contexts.add(phase.context);
+      }
+    }
+
+    const appsByNamespace = new Map<string, IAppSummary[]>();
+    await Promise.all(
+      [...contexts].map(async (context) => {
+        for (const app of await this.kubectl.listAppsInAllNamespaces(context)) {
+          const key = `${context}/${app.metadata?.namespace}`;
+          const apps = appsByNamespace.get(key) ?? [];
+          apps.push({
+            name: app.spec?.name ?? app.metadata?.name ?? '',
+            image: {
+              repository: app.spec?.image?.repository,
+              tag: app.spec?.image?.tag,
+            },
+          });
+          appsByNamespace.set(key, apps);
+        }
+      }),
+    );
+
+    // solo las apps de los namespaces de los pipelines de la lista (ya
+    // filtrada por equipo): las de otros equipos nunca salen de aquí
+    for (const pipeline of list.items) {
+      for (const phase of pipeline.phases ?? []) {
+        (phase as IPipelinePhase & { apps: IAppSummary[] }).apps = phase.enabled
+          ? (appsByNamespace.get(
+              `${phase.context}/${pipeline.name}-${phase.name}`,
+            ) ?? [])
+          : [];
+      }
+    }
+    return list;
   }
 
   public async getPipelineWithApps(

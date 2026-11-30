@@ -94,6 +94,77 @@
       </div>
     </section>
 
+    <section v-if="kubero.metricsEnabled" class="dashboard-panel pipeline-usage uct-card">
+      <div class="panel-heading">
+        <div>
+          <h2>{{ $t('overview.pipelineUsage.title') }}</h2>
+          <p>{{ $t('overview.pipelineUsage.description') }}</p>
+        </div>
+        <v-btn-toggle
+          v-model="pipelineUsageMetric"
+          mandatory
+          divided
+          density="compact"
+          variant="outlined"
+          color="primary"
+          class="pipeline-usage__toggle"
+          :aria-label="$t('overview.pipelineUsage.sortBy')"
+        >
+          <v-btn value="memoryBytes" prepend-icon="mdi-memory">{{ $t('overview.pipelineUsage.memory') }}</v-btn>
+          <v-btn value="cpuCores" prepend-icon="mdi-chip">{{ $t('overview.pipelineUsage.cpu') }}</v-btn>
+        </v-btn-toggle>
+      </div>
+
+      <div v-if="pipelineUsageLoading && pipelineUsage.length === 0">
+        <v-skeleton-loader v-for="index in 4" :key="`usage-skeleton-${index}`" type="list-item-two-line" />
+      </div>
+      <div v-else-if="pipelineUsage.length === 0" class="pipeline-usage__empty">
+        <v-icon icon="mdi-chart-box-outline" size="28" aria-hidden="true" />
+        <span>{{ $t('overview.pipelineUsage.empty') }}</span>
+      </div>
+      <template v-else>
+        <ol class="pipeline-usage__list">
+          <li v-for="(item, index) in visiblePipelineUsage" :key="item.name" class="pipeline-usage__row">
+            <span class="pipeline-usage__rank" aria-hidden="true">{{ index + 1 }}</span>
+            <div class="pipeline-usage__main">
+              <div class="pipeline-usage__line">
+                <RouterLink
+                  class="pipeline-usage__name"
+                  :to="{ name: 'Pipeline Apps', params: { pipeline: item.name } }"
+                  :title="$t('overview.pipelineUsage.openPipeline', { name: item.name })"
+                >{{ item.name }}</RouterLink>
+                <span class="pipeline-usage__values">
+                  <strong>{{ formatUsage(item[pipelineUsageMetric]) }}</strong>
+                  <small>{{ formatUsage(item[otherUsageMetric], otherUsageMetric) }}</small>
+                </span>
+              </div>
+              <div class="pipeline-usage__bar" aria-hidden="true">
+                <span :style="{ width: usageBarWidth(item[pipelineUsageMetric]) }"></span>
+              </div>
+              <div class="pipeline-usage__meta">
+                <span>{{ $t('overview.pipelineUsage.share', { percent: usageShare(item[pipelineUsageMetric]) }) }}</span>
+                <span v-if="item.phases.length > 1">
+                  {{ item.phases.map((phase) => `${$t(`pipeline.phases.${phase.name}`)} ${formatUsage(phase[pipelineUsageMetric])}`).join(' · ') }}
+                </span>
+              </div>
+            </div>
+          </li>
+        </ol>
+        <v-btn
+          v-if="pipelineUsage.length > PIPELINE_USAGE_TOP"
+          variant="text"
+          color="primary"
+          class="pipeline-usage__more"
+          :prepend-icon="showAllPipelineUsage ? 'mdi-chevron-up' : 'mdi-chevron-down'"
+          @click="showAllPipelineUsage = !showAllPipelineUsage"
+        >
+          {{ showAllPipelineUsage
+            ? $t('overview.pipelineUsage.showLess', { count: PIPELINE_USAGE_TOP })
+            : $t('overview.pipelineUsage.showAll', { count: pipelineUsage.length }) }}
+        </v-btn>
+      </template>
+    </section>
+
     <div class="chart-grid">
       <section class="dashboard-panel dashboard-panel--wide uct-card">
         <div class="panel-heading">
@@ -187,8 +258,8 @@
               </td>
             </tr>
             <tr v-if="!pipelinesLoading && pipelineRows.length === 0"><td colspan="6"><div class="table-empty"><v-icon icon="mdi-source-branch" size="28" /><span>{{ $t('overview.inventory.empty') }}</span></div></td></tr>
-            <template v-if="pipelinesLoading">
-              <tr v-for="index in skeletonRows" :key="`skeleton-${index}`"><td colspan="6"><v-skeleton-loader type="list-item" /></td></tr>
+            <template v-if="pipelinesLoading && pipelineRows.length === 0">
+              <tr v-for="index in 3" :key="`skeleton-${index}`"><td colspan="6"><v-skeleton-loader type="list-item" /></td></tr>
             </template>
           </tbody>
         </v-table>
@@ -253,13 +324,12 @@ const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').mat
 
 // Cada bloque tiene su propio estado de carga: así lo que llega primero se
 // muestra sin esperar al resto (antes todo esperaba a la petición más lenta).
-const pipelineListLoading = ref(false)
 const pipelinesLoading = ref(false)
-const pendingPipelines = ref(0)
 const usersLoading = ref(false)
 const teamsLoading = ref(false)
 const usageLoading = ref(false)
-const loading = computed(() => pipelinesLoading.value || usersLoading.value || teamsLoading.value || usageLoading.value)
+const pipelineUsageLoading = ref(false)
+const loading = computed(() => pipelinesLoading.value || usersLoading.value || teamsLoading.value || usageLoading.value || pipelineUsageLoading.value)
 const loadError = ref(false)
 const pipelines = ref<PipelineRow[]>([])
 const userCount = ref(0)
@@ -295,7 +365,6 @@ const totalApps = computed(() => pipelines.value.reduce((sum, pipeline) => sum +
 const enabledPhaseCount = computed(() => pipelines.value.reduce((sum, pipeline) => sum + pipeline.phases.filter((phase) => phase.enabled).length, 0))
 const hasPipelineData = computed(() => visiblePipelineRows.value.length > 0)
 const lastUpdatedLabel = computed(() => lastUpdated.value ? new Intl.DateTimeFormat(locale.value, { hour: '2-digit', minute: '2-digit' }).format(lastUpdated.value) : '—')
-const skeletonRows = computed(() => (pipelineListLoading.value ? 3 : Math.min(3, pendingPipelines.value)))
 const barChartStyle = computed(() => ({ height: `${Math.max(260, visiblePipelineRows.value.length * 42)}px` }))
 
 // 4 decimales: con apps en reposo el uso real (ej. 0.002 cores) redondeaba a
@@ -330,14 +399,45 @@ const cpuPercent = computed(() => (cpuCapacityCores.value > 0 ? (cpuCores.value 
 const memoryPercent = computed(() => (memoryCapacityBytes.value > 0 ? (memoryBytes.value / memoryCapacityBytes.value) * 100 : 0))
 // sin la capacidad del cluster no hay porcentaje que mostrar: "—" y no un 0%
 // que parece una medición
+// Consumo real de cada pipeline (todas sus fases), para ver quién usa más del
+// cluster. Por defecto se ordena por memoria: es lo que hace que Kubernetes
+// desaloje pods cuando falta.
+interface PipelineUsage extends Usage { name: string; phases: (Usage & { name: string })[] }
+type UsageMetric = 'memoryBytes' | 'cpuCores'
+const PIPELINE_USAGE_TOP = 10
+const pipelineUsage = ref<PipelineUsage[]>([])
+const pipelineUsageMetric = ref<UsageMetric>('memoryBytes')
+const showAllPipelineUsage = ref(false)
+const otherUsageMetric = computed<UsageMetric>(() => (pipelineUsageMetric.value === 'memoryBytes' ? 'cpuCores' : 'memoryBytes'))
+const sortedPipelineUsage = computed(() => {
+  const metric = pipelineUsageMetric.value
+  return [...pipelineUsage.value].sort((a, b) => b[metric] - a[metric] || a.name.localeCompare(b.name))
+})
+const visiblePipelineUsage = computed(() => (
+  showAllPipelineUsage.value ? sortedPipelineUsage.value : sortedPipelineUsage.value.slice(0, PIPELINE_USAGE_TOP)
+))
+const pipelineUsageTotal = computed(() => pipelineUsage.value.reduce((sum, item) => sum + item[pipelineUsageMetric.value], 0))
+const pipelineUsageMax = computed(() => sortedPipelineUsage.value[0]?.[pipelineUsageMetric.value] ?? 0)
+const formatUsage = (value: number, metric: UsageMetric = pipelineUsageMetric.value) => (
+  metric === 'cpuCores' ? `${formatCores(value)} cores` : formatMemory(value)
+)
+const usageShare = (value: number) => (
+  pipelineUsageTotal.value > 0 ? `${((value / pipelineUsageTotal.value) * 100).toFixed(1)}%` : '—'
+)
+// la barra es relativa al que más consume; un consumo mínimo igual se ve
+const usageBarWidth = (value: number) => {
+  if (pipelineUsageMax.value <= 0 || value <= 0) return '0%'
+  return `${Math.max((value / pipelineUsageMax.value) * 100, 1.5)}%`
+}
+
 const cpuPercentLabel = computed(() => (cpuCapacityCores.value > 0 ? `${cpuPercent.value.toFixed(1)}%` : '—'))
 const memoryPercentLabel = computed(() => (memoryCapacityBytes.value > 0 ? `${memoryPercent.value.toFixed(1)}%` : '—'))
 
 const metrics = computed(() => [
-  { label: t('overview.metrics.pipelines'), value: pipelines.value.length, loading: pipelinesLoading.value },
-  // un total parcial confundiría: estos dos esperan a que lleguen todos los pipelines
-  { label: t('overview.metrics.apps'), value: totalApps.value, loading: pipelinesLoading.value },
-  { label: t('overview.metrics.activePhases'), value: enabledPhaseCount.value, loading: pipelinesLoading.value },
+  // al refrescar se dejan los números anteriores en vez de volver al esqueleto
+  { label: t('overview.metrics.pipelines'), value: pipelines.value.length, loading: pipelinesLoading.value && pipelines.value.length === 0 },
+  { label: t('overview.metrics.apps'), value: totalApps.value, loading: pipelinesLoading.value && pipelines.value.length === 0 },
+  { label: t('overview.metrics.activePhases'), value: enabledPhaseCount.value, loading: pipelinesLoading.value && pipelines.value.length === 0 },
   { label: t('overview.metrics.teams'), value: teamCount.value, loading: teamsLoading.value },
   { label: t('overview.metrics.users'), value: userCount.value, loading: usersLoading.value },
 ])
@@ -441,47 +541,20 @@ function pipelineImages(pipeline: ApiPipeline): ImageSource[] {
   }))
 }
 
-// Pide el detalle de cada pipeline (4 a la vez) y publica cada fila apenas
-// llega, para que la tabla y los gráficos se vayan llenando. Al refrescar se
-// mantienen las filas anteriores hasta que llega su versión nueva.
-async function loadPipelineDetails(source: ApiPipeline[]) {
-  const previous = new Map(pipelines.value.map((row) => [row.name, row]))
-  const rows: Array<PipelineRow | undefined> = source.map((pipeline) => previous.get(pipeline.name))
-  const publish = () => { pipelines.value = rows.filter((row): row is PipelineRow => row !== undefined) }
-  publish()
-  pendingPipelines.value = source.length
-  let cursor = 0
-  async function worker() {
-    while (cursor < source.length) {
-      const index = cursor++
-      const pipeline = source[index]
-      try {
-        const response = await axios.get(`/api/pipelines/${encodeURIComponent(pipeline.name)}/apps`)
-        rows[index] = summarizePipeline(response.data ?? pipeline)
-      } catch {
-        rows[index] = summarizePipeline(pipeline)
-        loadError.value = true
-      }
-      pendingPipelines.value--
-      publish()
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(4, source.length) }, () => worker()))
-}
-
+// Una sola petición trae los pipelines con el resumen de sus apps (nombre e
+// imagen). Antes se pedía cada pipeline por separado (31 peticiones en la U,
+// de a 4) y los gráficos se volvían a dibujar con cada respuesta: la página
+// tardaba y se llenaba "en cascada". Al refrescar se mantienen los datos
+// anteriores hasta que llegan los nuevos.
 async function loadPipelines() {
   pipelinesLoading.value = true
-  pipelineListLoading.value = true
   try {
-    const response = await axios.get('/api/pipelines')
-    pipelineListLoading.value = false
-    await loadPipelineDetails((response.data?.items ?? []) as ApiPipeline[])
+    const response = await axios.get('/api/pipelines', { params: { apps: 'summary' } })
+    pipelines.value = ((response.data?.items ?? []) as ApiPipeline[]).map(summarizePipeline)
   } catch {
     pipelines.value = []
     loadError.value = true
   } finally {
-    pipelineListLoading.value = false
-    pendingPipelines.value = 0
     pipelinesLoading.value = false
   }
 }
@@ -536,12 +609,38 @@ async function loadUsage() {
   }
 }
 
+async function loadPipelineUsage() {
+  pipelineUsageLoading.value = true
+  try {
+    const { data } = await axios.get('/api/metrics/pipeline-usage')
+    const toUsage = (item: any) => ({
+      cpuCores: Number(item?.cpuCores) || 0,
+      memoryBytes: Number(item?.memoryBytes) || 0,
+    })
+    pipelineUsage.value = (Array.isArray(data) ? data : [])
+      .filter((item: any) => typeof item?.name === 'string')
+      .map((item: any) => ({
+        name: item.name,
+        ...toUsage(item),
+        phases: (Array.isArray(item.phases) ? item.phases : []).map((phase: any) => ({
+          name: String(phase?.name ?? ''),
+          ...toUsage(phase),
+        })),
+      }))
+  } catch {
+    // opcional, igual que el uso total: sin Prometheus el panel queda vacío
+    // sin mostrar el aviso de carga incompleta
+  } finally {
+    pipelineUsageLoading.value = false
+  }
+}
+
 async function loadOverview() {
   if (loading.value) return
   loadError.value = false
   // en paralelo y sin depender entre sí: la vista ya no espera a las
   // métricas para empezar a pedir los pipelines
-  await Promise.all([loadPipelines(), loadUserCount(), loadTeamCount(), loadUsage()])
+  await Promise.all([loadPipelines(), loadUserCount(), loadTeamCount(), loadUsage(), loadPipelineUsage()])
   lastUpdated.value = new Date()
 }
 
@@ -556,6 +655,30 @@ onMounted(() => {
 
 <style scoped>
 .overview-page { max-width: 1440px; padding: 32px 28px 48px; }
+.pipeline-usage { margin-bottom: 24px; }
+.pipeline-usage__toggle { flex: 0 0 auto; }
+.pipeline-usage__list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 32px; padding: 0; margin: 0; list-style: none; }
+.pipeline-usage__row { display: flex; min-width: 0; gap: 12px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid var(--uct-corp-gray-border); }
+.pipeline-usage__rank { flex: 0 0 22px; color: rgb(var(--v-theme-on-cardBackground)); font-family: var(--uct-font-mono); font-size: .75rem; font-weight: 600; line-height: 1.6; opacity: .55; text-align: right; }
+.pipeline-usage__main { min-width: 0; flex: 1; }
+.pipeline-usage__line { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.pipeline-usage__name { min-width: 0; overflow: hidden; color: rgb(var(--v-theme-on-cardBackground)); font-size: .875rem; font-weight: 600; text-decoration-color: rgba(var(--v-theme-primary), .45); text-decoration-thickness: 1px; text-overflow: ellipsis; text-underline-offset: 3px; white-space: nowrap; }
+.pipeline-usage__name:hover { color: rgb(var(--v-theme-primary)); text-decoration-color: currentColor; }
+.pipeline-usage__name:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 2px; border-radius: 2px; }
+.pipeline-usage__values { display: flex; flex: 0 0 auto; gap: 8px; align-items: baseline; color: rgb(var(--v-theme-on-cardBackground)); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pipeline-usage__values strong { font-size: .875rem; font-weight: 600; }
+.pipeline-usage__values small { font-size: .75rem; opacity: .6; }
+.pipeline-usage__bar { height: 6px; margin: 6px 0 5px; overflow: hidden; border-radius: 9999px; background: rgba(var(--v-theme-primary), .1); }
+.pipeline-usage__bar span { display: block; height: 100%; border-radius: inherit; background: rgb(var(--v-theme-primary)); transition: width .28s ease; }
+.pipeline-usage__meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: rgb(var(--v-theme-on-cardBackground)); font-size: .75rem; opacity: .62; }
+.pipeline-usage__empty { display: flex; min-height: 120px; flex-direction: column; gap: 8px; align-items: center; justify-content: center; color: rgb(var(--v-theme-on-cardBackground)); font-size: .875rem; opacity: .62; text-align: center; }
+.pipeline-usage__more { margin-top: 12px; }
+@media (max-width: 959px) {
+  .pipeline-usage__list { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pipeline-usage__bar span { transition: none; }
+}
 .overview-header { display: flex; justify-content: space-between; gap: 24px; align-items: flex-start; margin-bottom: 24px; }
 .overview-header h1 { margin: 0; }
 .overview-header p, .panel-heading p { max-width: 68ch; margin: 6px 0 0; color: rgb(var(--v-theme-on-background)); font-size: .875rem; line-height: 1.55; opacity: .68; }

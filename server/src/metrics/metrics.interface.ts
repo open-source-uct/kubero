@@ -41,6 +41,13 @@ export interface IClusterUsage extends IUsage {
   };
 }
 
+// Consumo real de un pipeline (todas sus fases): apps, bases de datos de sus
+// addons y builds, es decir, todo lo que corre en sus namespaces.
+export interface IPipelineUsage extends IUsage {
+  name: string;
+  phases: (IUsage & { name: string })[];
+}
+
 export type Rule = {
   alert: any;
   duration: number;
