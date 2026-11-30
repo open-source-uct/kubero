@@ -22,7 +22,10 @@ import type { V1Pod } from '@kubernetes/client-node';
 import { IUser } from '../auth/auth.interface';
 import { ConfigService } from '../config/config.service';
 import { KubectlTemplate } from '../templates/template';
-import { Stream } from 'stream';
+import { Stream, Writable } from 'stream';
+
+// kind del addon de PostgreSQL (el mismo que usa el cliente)
+const POSTGRES_ADDON_KIND = 'KuberoAddonPostgres';
 import { EventsGateway } from '../events/events.gateway';
 import { addonProblems } from './dto/app-validation.dto';
 
@@ -1306,6 +1309,124 @@ export class AppsService {
     }));
   }
 
+  // Respaldo (pg_dump) de la base de un addon de PostgreSQL de la app. Corre
+  // dentro del propio contenedor del addon, con su usuario y su base
+  // (POSTGRES_USER y POSTGRES_DB) por el socket local, así que Kubero no maneja
+  // la contraseña. `onStart` avisa cuando llega el primer byte, para que el
+  // controlador recién ahí responda como descarga: si falla antes, todavía
+  // puede devolver un error normal.
+  public async backupPostgresAddon(
+    pipelineName: string,
+    phaseName: string,
+    appName: string,
+    addonName: string,
+    user: IUser,
+    userGroups: string[],
+    output: Writable,
+    onStart: () => void,
+  ): Promise<void> {
+    // rechaza (403/404) un pipeline de otro equipo o una fase que no existe
+    const contextName = await this.pipelinesService.getContext(
+      pipelineName,
+      phaseName,
+      userGroups,
+    );
+    const app = await this.kubectl.getApp(
+      pipelineName,
+      phaseName,
+      appName,
+      contextName,
+    );
+    // solo un addon de PostgreSQL de esta app: el nombre no puede apuntar a
+    // otro pod del namespace
+    const isPostgresAddon = ((app?.spec?.addons ?? []) as unknown[]).some(
+      (addon: any) =>
+        addon?.kind === POSTGRES_ADDON_KIND &&
+        Object.values(addon?.resourceDefinitions ?? {}).some(
+          (definition: any) => definition?.metadata?.name === addonName,
+        ),
+    );
+    if (!app || !isPostgresAddon) {
+      throw new NotFoundException(
+        `La app ${appName} no tiene un addon de PostgreSQL llamado "${addonName}".`,
+      );
+    }
+
+    const namespace = pipelineName + '-' + phaseName;
+    const pod = (await this.kubectl.getPods(namespace, contextName)).find(
+      (p) =>
+        p.metadata?.labels?.['app.kubernetes.io/instance'] === addonName &&
+        p.status?.phase === 'Running',
+    );
+    if (!pod?.metadata?.name) {
+      throw new ConflictException(
+        'La base de datos no está corriendo. Espera a que el addon esté listo e inténtalo de nuevo.',
+      );
+    }
+    const container =
+      pod.spec?.containers?.find((c) => c.name === 'postgres')?.name ??
+      pod.spec?.containers?.[0]?.name ??
+      'postgres';
+
+    let started = false;
+    const stdout = new Writable({
+      write(chunk, _encoding, done) {
+        if (!started) {
+          started = true;
+          onStart();
+        }
+        if (output.write(chunk)) done();
+        else output.once('drain', () => done());
+      },
+    });
+    // solo para explicar un fallo; se guarda poco
+    let errors = '';
+    const stderr = new Writable({
+      write(chunk, _encoding, done) {
+        if (errors.length < 2000) errors += String(chunk);
+        done();
+      },
+    });
+
+    const status = await this.kubectl.execCommand(
+      namespace,
+      pod.metadata.name,
+      container,
+      [
+        'sh',
+        '-c',
+        // sin usuario propio el addon usa "postgres", y sin base, la del usuario
+        'exec pg_dump --no-owner --no-privileges -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}"',
+      ],
+      stdout,
+      stderr,
+      contextName,
+    );
+    if (status?.status !== 'Success') {
+      this.logger.warn(
+        `Backup of addon ${addonName} in ${namespace} failed: ${status?.message ?? ''} ${errors.trim()}`,
+      );
+      throw new ConflictException(
+        'No se pudo generar el respaldo de la base de datos.',
+      );
+    }
+    // un respaldo vacío igual se entrega como archivo
+    if (!started) onStart();
+
+    void this.NotificationsService.send({
+      name: 'backupAddon',
+      user: user.id,
+      resource: 'app',
+      action: 'backup',
+      severity: 'normal',
+      message: `Downloaded a backup of addon ${addonName} in ${pipelineName} phase: ${phaseName}`,
+      pipelineName,
+      phaseName,
+      appName,
+      data: {},
+    } as INotification);
+  }
+
   private toWorkload(
     pod: V1Pod,
     pipelineName: string,
@@ -1329,16 +1450,24 @@ export class AppsService {
       workload.unschedulable = scheduled.message;
     }
 
-    const containersCount = pod.spec?.containers?.length || 0;
-    for (let i = 0; i < containersCount; i++) {
+    for (const container of pod.spec?.containers ?? []) {
+      // por nombre: Kubernetes no garantiza que containerStatuses venga en el
+      // mismo orden que spec.containers
+      const status = pod.status?.containerStatuses?.find(
+        (s) => s.name === container.name,
+      );
+      const terminated = status?.lastState?.terminated;
       workload.containers.push({
-        name: pod.spec?.containers[i].name,
-        image: pod.spec?.containers[i].image,
-        restartCount: pod.status?.containerStatuses?.[i]?.restartCount,
-        ready: pod.status?.containerStatuses?.[i]?.ready,
-        started: pod.status?.containerStatuses?.[i]?.started,
-        waitingReason:
-          pod.status?.containerStatuses?.[i]?.state?.waiting?.reason,
+        name: container.name,
+        image: container.image,
+        restartCount: status?.restartCount,
+        ready: status?.ready,
+        started: status?.started,
+        waitingReason: status?.state?.waiting?.reason,
+        // por qué terminó la última vez (OOMKilled = se quedó sin memoria)
+        lastTerminationReason: terminated?.reason,
+        lastExitCode: terminated?.exitCode,
+        lastTerminatedAt: terminated?.finishedAt,
       } as WorkloadContainer);
     }
     return workload;

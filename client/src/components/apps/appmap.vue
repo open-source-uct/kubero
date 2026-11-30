@@ -16,6 +16,17 @@
     <v-progress-linear v-if="!loaded && !loadError" indeterminate color="primary" height="2" :aria-label="t('app.map.loading')" />
     <p v-if="loadError" class="app-map__notice">{{ t('app.map.loadError') }}</p>
 
+    <div v-if="map.deployError" role="alert" class="app-map__deploy-error">
+      <v-icon icon="mdi-alert-octagon-outline" size="20" aria-hidden="true" />
+      <div class="app-map__deploy-error-body">
+        <p><strong>{{ t('app.map.deployError.title') }}</strong> {{ t('app.map.deployError.hint') }}</p>
+        <details>
+          <summary>{{ t('app.map.deployError.details') }}</summary>
+          <pre class="app-map__mono">{{ map.deployError }}</pre>
+        </details>
+      </div>
+    </div>
+
     <div v-if="summary" role="status" class="app-map__summary" :class="`app-map__summary--${map.status}`">
       <v-icon :icon="map.status === 'problem' ? 'mdi-alert-outline' : 'mdi-progress-clock'" size="20" aria-hidden="true" />
       <p><strong>{{ summary.title }}</strong> {{ summary.detail }}</p>
@@ -94,7 +105,7 @@
           </li>
 
           <li v-for="addon in map.addons" :key="addon.host || addon.name" class="app-map__item">
-            <div class="app-map__node" :class="{ 'app-map__node--problem': addon.status === 'problem' }">
+            <div class="app-map__node" :class="{ 'app-map__node--problem': addon.status === 'problem', 'app-map__node--addon': addon.connection }">
               <span class="app-map__icon" aria-hidden="true"><v-icon :icon="addon.kind === 'KuberoAddonPostgres' ? 'mdi-database-outline' : 'mdi-puzzle-outline'" size="20" /></span>
               <div class="app-map__body">
                 <span class="app-map__kind">{{ t('app.map.kinds.addon') }}</span>
@@ -102,7 +113,39 @@
                 <span class="app-map__status" :class="`app-map__status--${addon.status}`">
                   <span class="app-map__dot" :class="`app-map__dot--${addon.status}`" aria-hidden="true"></span>{{ addonLabel(addon) }}
                 </span>
-                <span v-if="addon.host" class="app-map__meta">{{ t('app.map.addonHost', { host: addon.host }) }}</span>
+                <span v-if="addon.host && !addon.connection" class="app-map__meta">{{ t('app.map.addonHost', { host: addon.host }) }}</span>
+                <details v-if="addon.connection" class="app-map__connection">
+                  <summary>{{ t('app.map.connection.title') }}</summary>
+                  <dl>
+                    <div><dt>{{ t('app.map.connection.host') }}</dt><dd class="app-map__mono">{{ addon.connection.host }}</dd></div>
+                    <div><dt>{{ t('app.map.connection.port') }}</dt><dd class="app-map__mono">{{ addon.connection.port }}</dd></div>
+                    <div><dt>{{ t('app.map.connection.database') }}</dt><dd class="app-map__mono">{{ addon.connection.database }}</dd></div>
+                    <div><dt>{{ t('app.map.connection.user') }}</dt><dd class="app-map__mono">{{ addon.connection.user }}</dd></div>
+                  </dl>
+                  <span class="app-map__kind">{{ t('app.map.connection.url') }}</span>
+                  <code class="app-map__url">{{ addon.connection.url }}</code>
+                  <p class="app-map__meta">{{ t('app.map.connection.passwordHint') }}</p>
+                  <v-btn
+                    size="small"
+                    variant="text"
+                    color="primary"
+                    class="app-map__copy"
+                    :prepend-icon="copied === addon.resource ? 'mdi-check' : 'mdi-content-copy'"
+                    @click="copyUrl(addon)"
+                  >{{ copied === addon.resource ? t('app.map.connection.copied') : t('app.map.connection.copy') }}</v-btn>
+                </details>
+                <div v-if="addon.connection && canBackup" class="app-map__actions">
+                  <v-btn
+                    size="small"
+                    variant="outlined"
+                    color="primary"
+                    prepend-icon="mdi-database-export-outline"
+                    :title="t('app.map.backup.hint')"
+                    :loading="backingUp === addon.resource"
+                    :disabled="Boolean(backingUp)"
+                    @click="downloadBackup(addon)"
+                  >{{ t('app.map.backup.download') }}</v-btn>
+                </div>
                 <template v-if="addon.action && addon.reason && addon.reason !== 'noPods'">
                   <p class="app-map__hint">{{ t(`app.map.hints.${addon.reason}`) }}</p>
                   <div v-if="addon.status === 'problem'" class="app-map__actions">
@@ -143,6 +186,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import axios from 'axios'
+import { useNotificationStore } from '@/stores/notifications'
+import { useAuthStore } from '@/stores/auth'
 import {
   buildAppMap,
   type AddonStatus,
@@ -180,15 +225,26 @@ let loading = false
 let pendingReload = false
 
 const hasAddons = computed(() => ((props.appData as any)?.spec?.addons?.length ?? 0) > 0)
-const map = computed(() => buildAppMap(props.app, (props.appData as any)?.spec, pods.value, addonStatuses.value))
+const map = computed(() => buildAppMap(props.app, (props.appData as any)?.spec, pods.value, addonStatuses.value, (props.appData as any)?.status))
+// descargar el respaldo de un addon exige poder editar la app (el servidor
+// además revisa que sea de un equipo del usuario)
+const authStore = useAuthStore()
+const canBackup = computed(() => authStore.hasPermission('app:write'))
+// addon cuya URL se acaba de copiar y addon cuyo respaldo se está descargando
+const copied = ref('')
+const backingUp = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 const summary = computed(() => {
   if (!loaded.value) return null
   const m = map.value
-  if (m.status === 'problem') {
+  // el error de despliegue ya tiene su propio aviso: aquí se cuentan pods y addons
+  const problems = m.problems - (m.deployError ? 1 : 0)
+  if (problems > 0) {
     const detail = m.access?.status === 'ok' ? t('app.map.summary.reachable') : m.access?.status === 'problem' ? t('app.map.summary.down') : ''
-    return { title: t('app.map.summary.problem', m.problems), detail }
+    return { title: t('app.map.summary.problem', problems), detail }
   }
+  if (m.status === 'problem') return null
   if (m.status === 'progress') return { title: t('app.map.summary.progress'), detail: '' }
   return null
 })
@@ -202,9 +258,52 @@ function workloadLabel(workload: MapWorkload) {
 // reinicios, cuándo partió y, si falla, el motivo de Kubernetes tal cual (sirve para buscarlo)
 function podDetails(pod: MapPod) {
   const parts = [t('app.map.restarts', pod.restarts)]
+  // aunque ya esté corriendo, conviene saber que se reinició por memoria
+  if (pod.restarts > 0 && pod.lastRestartOutOfMemory && pod.reason !== 'oomKilled') parts.push(t('app.map.lastRestartOom'))
   if (pod.startedAt) parts.push(t('app.map.started', { time: since(pod.startedAt) }))
   if (pod.status === 'problem' && pod.rawReason) parts.push(pod.rawReason)
   return parts.join(' · ')
+}
+
+async function copyUrl(addon: MapAddon) {
+  if (!addon.connection) return
+  try {
+    await navigator.clipboard.writeText(addon.connection.url)
+    copied.value = addon.resource
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copied.value = '' }, 2000)
+  } catch {
+    // sin permiso para el portapapeles: la URL sigue a la vista para copiarla a mano
+  }
+}
+
+// Se pide con axios (y no con un enlace) para poder mostrar el error si el
+// servidor no logra generar el respaldo, en vez de descargar un archivo vacío.
+async function downloadBackup(addon: MapAddon) {
+  if (backingUp.value) return
+  backingUp.value = addon.resource
+  try {
+    const url = `/api/apps/${encodeURIComponent(props.pipeline)}/${encodeURIComponent(props.phase)}/${encodeURIComponent(props.app)}/addons/${encodeURIComponent(addon.resource)}/backup`
+    const response = await axios.get(url, { responseType: 'blob' })
+    const disposition: string = response.headers['content-disposition'] ?? ''
+    const filename = disposition.match(/filename="([^"]+)"/)?.[1] ?? `${addon.resource}.sql`
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(response.data)
+    link.download = filename
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  } catch (error: any) {
+    // el cuerpo del error llega como blob: se lee su mensaje si lo trae
+    let message = ''
+    try {
+      message = JSON.parse(await error?.response?.data?.text?.())?.message ?? ''
+    } catch {
+      message = ''
+    }
+    useNotificationStore().error(t('app.map.backup.error'), message)
+  } finally {
+    backingUp.value = ''
+  }
 }
 
 function addonLabel(addon: MapAddon) {
@@ -296,6 +395,7 @@ watch(hasAddons, (has) => {
 })
 onMounted(() => document.addEventListener('visibilitychange', onVisibility))
 onBeforeUnmount(() => {
+  clearTimeout(copiedTimer)
   stop()
   document.removeEventListener('visibilitychange', onVisibility)
 })
@@ -395,6 +495,33 @@ onBeforeUnmount(() => {
 .app-map__summary--problem .v-icon,
 .app-map__summary--problem strong { color: var(--map-problem); }
 
+.app-map__deploy-error {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 16px;
+  border: 1px solid rgba(var(--v-theme-error), 0.45);
+  border-radius: 8px;
+  background: rgba(var(--v-theme-error), 0.07);
+}
+.app-map__deploy-error > .v-icon { margin-top: 1px; color: var(--map-problem); }
+.app-map__deploy-error-body { display: grid; gap: 6px; min-width: 0; }
+.app-map__deploy-error p { margin: 0; font-size: 0.875rem; line-height: 1.5; }
+.app-map__deploy-error strong { color: var(--map-problem); }
+.app-map__deploy-error summary { cursor: pointer; font-size: 0.8125rem; font-weight: 600; }
+.app-map__deploy-error pre {
+  max-height: 160px;
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-on-cardBackground), 0.06);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.app-map__deploy-error summary:focus-visible,
+.app-map__connection summary:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 2px; border-radius: 2px; }
+
 .app-map__scroll { overflow-x: auto; padding-bottom: 4px; }
 
 /* árbol horizontal: las líneas salen de los bordes de cada lista (::before y ::after) */
@@ -470,6 +597,25 @@ onBeforeUnmount(() => {
 }
 .app-map__node--root { width: 220px; border: 2px solid rgb(var(--v-theme-primary)); }
 .app-map__node--pod { width: 360px; }
+.app-map__node--addon { width: 380px; }
+
+.app-map__connection { margin-top: 4px; font-size: 0.75rem; }
+.app-map__connection summary { cursor: pointer; color: rgb(var(--v-theme-primary)); font-size: 0.8125rem; font-weight: 600; }
+.app-map__connection dl { display: grid; gap: 2px; margin: 8px 0 6px; }
+.app-map__connection dl > div { display: flex; gap: 8px; justify-content: space-between; }
+.app-map__connection dt { color: var(--map-neutral); }
+.app-map__connection dd { margin: 0; overflow-wrap: anywhere; text-align: right; }
+.app-map__url {
+  display: block;
+  margin: 2px 0 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-on-cardBackground), 0.06);
+  font-family: var(--uct-font-mono);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.app-map__copy { margin-left: -8px; }
 .app-map__node--problem {
   border: 2px solid rgba(var(--v-theme-error), 0.5);
   background: rgba(var(--v-theme-error), 0.06);
@@ -561,7 +707,8 @@ onBeforeUnmount(() => {
   .app-map__item--group > .app-map__node::after { display: none; }
   .app-map__node,
   .app-map__node--root,
-  .app-map__node--pod { width: 100%; }
+  .app-map__node--pod,
+  .app-map__node--addon { width: 100%; }
   .app-map__name { white-space: normal; overflow-wrap: anywhere; }
 }
 

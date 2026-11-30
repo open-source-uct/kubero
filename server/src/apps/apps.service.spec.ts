@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { Writable } from 'stream';
 import {
   BadRequestException,
   ConflictException,
@@ -150,6 +151,7 @@ describe('AppsService', () => {
             getAddonVolumes: jest.fn().mockResolvedValue([]),
             deleteAddonVolumes: jest.fn().mockResolvedValue([]),
             replaceAppObject: jest.fn(),
+            execCommand: jest.fn(),
           },
         },
         {
@@ -288,6 +290,200 @@ describe('AppsService', () => {
       expect(Object.keys(app.ingress.annotations)).toContain(
         'cert-manager.io/cluster-issuer',
       );
+    });
+  });
+
+  describe('backupPostgresAddon', () => {
+    const sink = () => {
+      const chunks: string[] = [];
+      const stream = new Writable({
+        write(chunk: any, _enc: any, done: () => void) {
+          chunks.push(String(chunk));
+          done();
+        },
+      });
+      return { stream, text: () => chunks.join('') };
+    };
+    const appWithAddon = {
+      metadata: { name: 'api' },
+      spec: {
+        addons: [
+          {
+            kind: 'KuberoAddonPostgres',
+            resourceDefinitions: {
+              KuberoAddonPostgres: { metadata: { name: 'api-postgres' } },
+            },
+          },
+        ],
+      },
+    };
+    const addonPod = (phase = 'Running') => ({
+      metadata: {
+        name: 'api-postgres-0',
+        labels: { 'app.kubernetes.io/instance': 'api-postgres' },
+      },
+      spec: { containers: [{ name: 'postgres' }] },
+      status: { phase },
+    });
+
+    beforeEach(() => {
+      (pipelinesService.getContext as jest.Mock).mockResolvedValue('ctx');
+      (kubectl.getApp as jest.Mock).mockResolvedValue(appWithAddon);
+      (kubectl.getPods as jest.Mock).mockResolvedValue([
+        {
+          metadata: { name: 'otro-pod', labels: {} },
+          status: { phase: 'Running' },
+        },
+        addonPod(),
+      ]);
+    });
+
+    it('ejecuta pg_dump en el contenedor del addon, entrega la salida y lo registra', async () => {
+      (kubectl.execCommand as jest.Mock).mockImplementation(
+        async (_ns, _pod, _c, _cmd, stdout) => {
+          stdout.write('-- PostgreSQL database dump\n');
+          return { status: 'Success' };
+        },
+      );
+      const out = sink();
+      const onStart = jest.fn();
+      await service.backupPostgresAddon(
+        'pipe',
+        'production',
+        'api',
+        'api-postgres',
+        user,
+        ['team'],
+        out.stream,
+        onStart,
+      );
+      expect(onStart).toHaveBeenCalledTimes(1);
+      expect(out.text()).toContain('PostgreSQL database dump');
+      const [ns, pod, container, command, , , context] = (
+        kubectl.execCommand as jest.Mock
+      ).mock.calls[0];
+      expect([ns, pod, container, context]).toEqual([
+        'pipe-production',
+        'api-postgres-0',
+        'postgres',
+        'ctx',
+      ]);
+      // comando fijo: usuario y base salen de las variables del contenedor
+      expect(command.join(' ')).toContain('pg_dump');
+      expect(command.join(' ')).toContain('${POSTGRES_USER:-postgres}');
+      expect(notificationsService.send).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'backup', appName: 'api' }),
+      );
+    });
+
+    it('rechaza un nombre que no es un addon de PostgreSQL de la app', async () => {
+      await expect(
+        service.backupPostgresAddon(
+          'pipe',
+          'production',
+          'api',
+          'otro-pod',
+          user,
+          [],
+          sink().stream,
+          jest.fn(),
+        ),
+      ).rejects.toThrow(NotFoundException);
+      expect(kubectl.execCommand).not.toHaveBeenCalled();
+    });
+
+    it('avisa si la base de datos no está corriendo', async () => {
+      (kubectl.getPods as jest.Mock).mockResolvedValue([addonPod('Pending')]);
+      await expect(
+        service.backupPostgresAddon(
+          'pipe',
+          'production',
+          'api',
+          'api-postgres',
+          user,
+          [],
+          sink().stream,
+          jest.fn(),
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('no registra el respaldo si pg_dump falla', async () => {
+      (kubectl.execCommand as jest.Mock).mockResolvedValue({
+        status: 'Failure',
+        message: 'command terminated with non-zero exit code',
+      });
+      await expect(
+        service.backupPostgresAddon(
+          'pipe',
+          'production',
+          'api',
+          'api-postgres',
+          user,
+          [],
+          sink().stream,
+          jest.fn(),
+        ),
+      ).rejects.toThrow(ConflictException);
+      expect(notificationsService.send).not.toHaveBeenCalled();
+    });
+
+    it('respeta el acceso por equipo antes de tocar el cluster', async () => {
+      (pipelinesService.getContext as jest.Mock).mockRejectedValue(
+        new ForbiddenException('No access to this pipeline'),
+      );
+      await expect(
+        service.backupPostgresAddon(
+          'pipe',
+          'production',
+          'api',
+          'api-postgres',
+          user,
+          [],
+          sink().stream,
+          jest.fn(),
+        ),
+      ).rejects.toThrow(ForbiddenException);
+      expect(kubectl.getApp).not.toHaveBeenCalled();
+    });
+  });
+
+  it('getPods entrega por qué terminó cada contenedor la última vez, buscado por nombre', async () => {
+    (pipelinesService.getContext as jest.Mock).mockResolvedValue('ctx');
+    (kubectl.getPods as jest.Mock).mockResolvedValue([
+      {
+        metadata: {
+          name: 'api-kuberoapp-web-1',
+          generateName: 'api-kuberoapp-web-',
+        },
+        spec: { containers: [{ name: 'kuberoapp-web' }, { name: 'sidecar' }] },
+        status: {
+          phase: 'Running',
+          // en otro orden que spec.containers
+          containerStatuses: [
+            { name: 'sidecar', restartCount: 0, ready: true },
+            {
+              name: 'kuberoapp-web',
+              restartCount: 4,
+              ready: false,
+              state: { waiting: { reason: 'CrashLoopBackOff' } },
+              lastState: { terminated: { reason: 'OOMKilled', exitCode: 137 } },
+            },
+          ],
+        },
+      },
+    ]);
+    const [pod] = await service.getPods('pipe', 'production', 'api', []);
+    expect(pod.containers[0]).toMatchObject({
+      name: 'kuberoapp-web',
+      restartCount: 4,
+      waitingReason: 'CrashLoopBackOff',
+      lastTerminationReason: 'OOMKilled',
+      lastExitCode: 137,
+    });
+    expect(pod.containers[1]).toMatchObject({
+      name: 'sidecar',
+      restartCount: 0,
     });
   });
 
@@ -1867,8 +2063,8 @@ describe('AppsService', () => {
             phase: 'Running',
             startTime: '2024-01-01T00:00:00Z',
             containerStatuses: [
-              { restartCount: 1, ready: true, started: true },
-              { restartCount: 0, ready: false, started: false },
+              { name: 'web', restartCount: 1, ready: true, started: true },
+              { name: 'worker', restartCount: 0, ready: false, started: false },
             ],
           },
           spec: {

@@ -1096,6 +1096,7 @@
 </template>
 
 <script lang="ts">
+import { joinCommand, splitCommand } from "../../utils/commandLine";
 import axios from "axios";
 import formValidationMixin from "../../composables/formValidationMixin";
 import { advancedAppFields } from "../../validation/advancedApps";
@@ -2636,13 +2637,13 @@ export default defineComponent({
         //cronjob.command = cronjob.command.replace(/\//g, '-');
         //cronjob.command = cronjob.command.replace(/\*/g, '*');
         //cronjob.command = cronjob.command.split(" ");
-        cronjob.command = cronjob.command.match(/(?:[^\s"]+|"[^"]*")+/g);
+        cronjob.command = splitCommand(cronjob.command);
       });
       return cronjobs;
     },
     cronjobUnformat(cronjobs: Cronjob[]) {
       cronjobs.map((cronjob) => {
-        cronjob.command = cronjob.command.join(" ");
+        cronjob.command = joinCommand(cronjob.command);
       });
       return cronjobs;
     },
