@@ -356,15 +356,29 @@ export class KubernetesService {
   // Namespaces de las fases habilitadas de todos los pipelines, sin filtrar
   // por equipo: ahí viven las apps de Kubero y sus addons
   public async getPipelineNamespaces(): Promise<string[]> {
+    const namespaces = (await this.getPipelinePhases()).map((p) => p.namespace);
+    return [...new Set(namespaces)];
+  }
+
+  // Fases habilitadas de todos los pipelines, con su namespace
+  // (<pipeline>-<fase>). El nombre del namespace no basta para saber a qué
+  // pipeline pertenece: un pipeline puede llevar guiones en su nombre.
+  public async getPipelinePhases(): Promise<
+    { pipeline: string; phase: string; namespace: string }[]
+  > {
     const pipelines = await this.fetchPipelines();
-    const namespaces = new Set<string>();
+    const phases: { pipeline: string; phase: string; namespace: string }[] = [];
     for (const pipeline of pipelines.items ?? []) {
       for (const phase of pipeline.spec?.phases ?? []) {
         if (phase.enabled)
-          namespaces.add(`${pipeline.spec.name}-${phase.name}`);
+          phases.push({
+            pipeline: pipeline.spec.name,
+            phase: phase.name,
+            namespace: `${pipeline.spec.name}-${phase.name}`,
+          });
       }
     }
-    return [...namespaces];
+    return phases;
   }
 
   public async getPipelinesList(
@@ -666,6 +680,21 @@ export class KubernetesService {
     const appslist = {} as IKubectlAppList;
     appslist.items = [];
     return appslist;
+  }
+
+  // Todas las apps del cluster en una sola llamada (sin las que se están
+  // borrando). A diferencia de getAllAppsList, un error se propaga: quien la
+  // usa para contar apps no debe mostrar "0" cuando en realidad falló.
+  public async listAppsInAllNamespaces(
+    context: string,
+  ): Promise<IKubectlApp[]> {
+    const { customObjectsApi } = this.clientsForContext(context);
+    const list = (await customObjectsApi.listClusterCustomObject({
+      group: 'application.kubero.dev',
+      version: 'v1alpha1',
+      plural: 'kuberoapps',
+    })) as IKubectlAppList;
+    return withoutDeleting(list.items ?? []);
   }
 
   public async getAllAppsList(context: string): Promise<IKubectlAppList> {

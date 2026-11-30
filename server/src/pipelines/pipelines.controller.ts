@@ -11,6 +11,7 @@ import {
   Param,
   Post,
   Put,
+  Query,
   UseGuards,
   Request,
 } from '@nestjs/common';
@@ -21,6 +22,7 @@ import {
   ApiForbiddenResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiQuery,
 } from '@nestjs/swagger';
 import { CreatePipelineDTO } from './dto/replacePipeline.dto';
 import { GetPipelineDTO } from './dto/getPipeline.dto';
@@ -51,7 +53,19 @@ export class PipelinesController {
     isArray: false,
   })
   @ApiOperation({ summary: 'Get all pipelines' })
-  async getPipelines(@Request() req: any) {
+  @ApiQuery({
+    name: 'apps',
+    required: false,
+    enum: ['summary'],
+    description:
+      'summary: incluye el nombre y la imagen de las apps de cada fase (Vista general)',
+  })
+  async getPipelines(@Request() req: any, @Query('apps') apps?: string) {
+    if (apps === 'summary') {
+      return this.pipelinesService.listPipelinesWithAppSummary(
+        req.user.userGroups,
+      );
+    }
     return this.pipelinesService.listPipelines(req.user.userGroups);
   }
 
