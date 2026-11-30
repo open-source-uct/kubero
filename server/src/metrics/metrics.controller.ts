@@ -111,6 +111,24 @@ export class MetricsController {
     return this.metricsService.getClusterWideUsage();
   }
 
+  @Get('/pipeline-usage')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  // el consumo de los pipelines de todos los equipos: mismo permiso que el
+  // total del cluster, no se acota por equipo
+  @Permissions('config:write')
+  @ApiBearerAuth('bearerAuth')
+  @ApiForbiddenResponse({
+    description: 'Error: Unauthorized',
+    type: OKDTO,
+    isArray: false,
+  })
+  @ApiOperation({
+    summary: 'Get the real CPU/memory usage of each pipeline',
+  })
+  async getPipelineUsage() {
+    return this.metricsService.getPipelineUsage();
+  }
+
   @Get('/timeseries/:type/:pipeline/:phase/:app')
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @Permissions('app:read', 'app:write')

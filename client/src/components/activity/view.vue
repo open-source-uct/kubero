@@ -72,7 +72,14 @@
           <tr v-for="event in loading ? [] : auditEvents" :key="event.id">
             <td><time :datetime="event.timestamp">{{ formatDate(event.timestamp) }}</time></td>
             <td>{{ event.users?.username || $t('activity.deletedUser') }}</td>
-            <td><div class="activity-identity"><v-icon :icon="event.pipeline ? 'mdi-source-branch' : 'mdi-cog-outline'" color="primary" size="21" aria-hidden="true" /><div><strong>{{ event.pipeline || $t('activity.system') }}</strong><div class="text-caption">{{ [event.phase && phaseLabel(event.phase), event.app].filter(Boolean).join(' / ') }}</div></div></div></td>
+            <td><div class="activity-identity"><v-icon :icon="event.pipeline ? 'mdi-source-branch' : 'mdi-cog-outline'" color="primary" size="21" aria-hidden="true" /><div>
+              <RouterLink v-if="event.pipeline" class="activity-link activity-link--pipeline" :to="{ name: 'Pipeline Apps', params: { pipeline: event.pipeline } }" :title="$t('pipeline.list.openNamed', { name: event.pipeline })">{{ event.pipeline }}</RouterLink>
+              <strong v-else>{{ $t('activity.system') }}</strong>
+              <div class="text-caption">
+                <RouterLink v-if="event.pipeline && event.phase && event.app" class="activity-link" :to="{ name: 'App Dashboard', params: { pipeline: event.pipeline, phase: event.phase, app: event.app } }">{{ phaseLabel(event.phase) }} / {{ event.app }}</RouterLink>
+                <template v-else>{{ [event.phase && phaseLabel(event.phase), event.app].filter(Boolean).join(' / ') }}</template>
+              </div>
+            </div></div></td>
             <td><v-chip size="small" variant="tonal" label :color="normalizeAction(event.action) === 'delete' ? 'error' : 'primary'">{{ actionLabel(event.action) }}</v-chip><div class="text-caption">{{ resourceLabel(event.resource) }}</div></td>
             <td :title="event.message">{{ describe(event) }}</td>
           </tr>
@@ -237,6 +244,11 @@ onBeforeUnmount(() => request?.abort())
 .activity-table time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .activity-identity { display: flex; min-width: 220px; gap: 11px; align-items: flex-start; }
 .activity-identity strong { font-size: .875rem; font-weight: 600; }
+/* el pipeline y la app de cada evento llevan a su página (pedido del profesor) */
+.activity-link { color: inherit; text-decoration-color: rgba(var(--v-theme-primary), .45); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.activity-link:hover { color: rgb(var(--v-theme-primary)); text-decoration-color: currentColor; }
+.activity-link:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 2px; border-radius: 2px; }
+.activity-link--pipeline { color: rgb(var(--v-theme-on-cardBackground)); font-size: .875rem; font-weight: 600; }
 @media (max-width: 1100px) {
   .activity-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .activity-pipeline-filter { grid-column: 1 / -1; }

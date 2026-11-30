@@ -424,6 +424,101 @@ describe('MetricsService', () => {
   });
 });
 
+describe('MetricsService.getPipelineUsage', () => {
+  let service: MetricsService;
+  let kubectl: any;
+  const serie = (namespace: string, value: number) => ({
+    metric: { labels: { namespace } },
+    value: { value },
+  });
+
+  beforeEach(() => {
+    kubectl = {
+      // un pipeline con guion en el nombre y dos fases, y otro sin consumo
+      getPipelinePhases: jest.fn().mockResolvedValue([
+        {
+          pipeline: 'uct-map',
+          phase: 'production',
+          namespace: 'uct-map-production',
+        },
+        { pipeline: 'uct-map', phase: 'test', namespace: 'uct-map-test' },
+        { pipeline: 'roomies', phase: 'test', namespace: 'roomies-test' },
+        {
+          pipeline: 'vacio',
+          phase: 'production',
+          namespace: 'vacio-production',
+        },
+      ]),
+    };
+    service = new MetricsService(kubectl);
+    (service['prom'] as any).instantQuery.mockImplementation((query: string) =>
+      Promise.resolve({
+        result: query.includes('container_cpu_usage_seconds_total')
+          ? [
+              serie('uct-map-production', 0.1),
+              serie('uct-map-test', 0.05),
+              serie('roomies-test', 0.3),
+            ]
+          : [
+              serie('uct-map-production', 600),
+              serie('uct-map-test', 100),
+              serie('roomies-test', 500),
+            ],
+      }),
+    );
+  });
+
+  it('suma las fases de cada pipeline y ordena por memoria', async () => {
+    const result = await service.getPipelineUsage();
+    expect(result.map((p) => p.name)).toEqual(['uct-map', 'roomies', 'vacio']);
+    expect(result[0].cpuCores).toBeCloseTo(0.15);
+    expect(result[0].memoryBytes).toBe(700);
+    expect(result[0].phases).toEqual([
+      { name: 'production', cpuCores: 0.1, memoryBytes: 600 },
+      { name: 'test', cpuCores: 0.05, memoryBytes: 100 },
+    ]);
+    // un pipeline sin datos en Prometheus aparece con consumo cero
+    expect(result[2]).toEqual({
+      name: 'vacio',
+      cpuCores: 0,
+      memoryBytes: 0,
+      phases: [{ name: 'production', cpuCores: 0, memoryBytes: 0 }],
+    });
+  });
+
+  it('hace solo dos consultas, agrupadas por namespace y sin la serie del pod', async () => {
+    await service.getPipelineUsage();
+    const queries: string[] = (
+      service['prom'] as any
+    ).instantQuery.mock.calls.map((call: string[]) => call[0]);
+    expect(queries).toHaveLength(2);
+    for (const q of queries) {
+      expect(q).toContain('sum by (namespace)');
+      expect(q).toContain('container!="",container!="POD"');
+    }
+  });
+
+  it('deja fuera de la consulta un namespace con caracteres no válidos', async () => {
+    kubectl.getPipelinePhases.mockResolvedValue([
+      { pipeline: 'ok', phase: 'production', namespace: 'ok-production' },
+      { pipeline: 'x', phase: 'p', namespace: 'x"}|evil' },
+    ]);
+    await service.getPipelineUsage();
+    const query: string = (service['prom'] as any).instantQuery.mock
+      .calls[0][0];
+    expect(query).toContain('namespace=~"ok-production"');
+    expect(query).not.toContain('evil');
+  });
+
+  it('devuelve una lista vacía si Prometheus falla', async () => {
+    (service['prom'] as any).instantQuery.mockRejectedValue({
+      errorType: 'network_error',
+      error: 'timeout',
+    });
+    expect(await service.getPipelineUsage()).toEqual([]);
+  });
+});
+
 describe('describePrometheusError', () => {
   it('usa el tipo y el mensaje del objeto de prometheus-query, sin "original"', () => {
     const text = describePrometheusError({

@@ -145,6 +145,18 @@ const messages = {
             platform: 'Kubero platform',
           },
         },
+        pipelineUsage: {
+          title: 'Usage by pipeline',
+          description: 'CPU and memory each pipeline is using right now: its apps, databases and builds, across all its phases.',
+          sortBy: 'Sort by',
+          memory: 'Memory',
+          cpu: 'CPU',
+          share: '{percent} of total',
+          showAll: 'Show all {count} pipelines',
+          showLess: 'Show only the top {count}',
+          empty: 'No usage data. Check that Prometheus is available.',
+          openPipeline: 'Open pipeline {name}',
+        },
         charts: {
           appsByPipeline: 'Applications by pipeline',
           appsByPipelineDescription: 'The ten pipelines with the largest application footprint.',

@@ -41,6 +41,7 @@ describe('MetricsController', () => {
       getCPUMetrics: jest.fn(),
       getRules: jest.fn(),
       getClusterWideUsage: jest.fn(),
+      getPipelineUsage: jest.fn(),
     } as any;
 
     pipelinesService = { getContext: jest.fn().mockResolvedValue('ctx') };
@@ -95,6 +96,19 @@ describe('MetricsController', () => {
     const result = await controller.getClusterUsage();
     expect(service.getClusterWideUsage).toHaveBeenCalled();
     expect(result).toEqual(usage);
+  });
+
+  it('should get the usage of each pipeline', async () => {
+    const usage = [
+      {
+        name: 'roomies',
+        cpuCores: 0.3,
+        memoryBytes: 2048,
+        phases: [{ name: 'test', cpuCores: 0.3, memoryBytes: 2048 }],
+      },
+    ];
+    service.getPipelineUsage.mockResolvedValue(usage);
+    expect(await controller.getPipelineUsage()).toEqual(usage);
   });
 
   it('should get timeseries', async () => {

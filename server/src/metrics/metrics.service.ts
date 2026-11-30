@@ -3,6 +3,7 @@ import {
   MetricsOptions,
   IMetric,
   IClusterUsage,
+  IPipelineUsage,
   PrometheusQuery,
   Rule,
 } from './metrics.interface';
@@ -196,6 +197,72 @@ export class MetricsService {
       memoryCapacityBytes: values.memoryCapacity ?? 0,
       breakdown,
     };
+  }
+
+  // Consumo real de cada pipeline, para ver en el panel quién usa más del
+  // cluster. Suma todo lo que corre en los namespaces de sus fases (apps,
+  // bases de datos de los addons y builds) con dos consultas agrupadas por
+  // namespace, en vez de dos por pipeline. Ordenado por memoria, de mayor a
+  // menor: es lo que hace que Kubernetes desaloje pods cuando falta.
+  public async getPipelineUsage(): Promise<IPipelineUsage[]> {
+    const phases = (await this.kubectl.getPipelinePhases()).filter((p) =>
+      DNS_LABEL.test(p.namespace),
+    );
+    if (phases.length === 0) return [];
+
+    const selector = `namespace=~"${phases.map((p) => p.namespace).join('|')}",container!="",container!="POD"`;
+    const byNamespace = new Map<string, { cpu: number; memory: number }>();
+    try {
+      const [cpu, memory] = await Promise.all([
+        this.prom.instantQuery(
+          `sum by (namespace) (rate(container_cpu_usage_seconds_total{${selector}}[5m]))`,
+        ),
+        this.prom.instantQuery(
+          `sum by (namespace) (container_memory_working_set_bytes{${selector}})`,
+        ),
+      ]);
+      const read = (result: QueryResult, key: 'cpu' | 'memory') => {
+        for (const serie of result?.result ?? []) {
+          const namespace = serie.metric?.labels?.namespace;
+          if (!namespace) continue;
+          const usage = byNamespace.get(namespace) ?? { cpu: 0, memory: 0 };
+          usage[key] = Number(serie.value?.value) || 0;
+          byNamespace.set(namespace, usage);
+        }
+      };
+      read(cpu, 'cpu');
+      read(memory, 'memory');
+    } catch (error) {
+      Logger.warn(
+        'error fetching pipeline usage: ' + describePrometheusError(error),
+      );
+      return [];
+    }
+
+    const pipelines = new Map<string, IPipelineUsage>();
+    for (const { pipeline, phase, namespace } of phases) {
+      const usage = byNamespace.get(namespace) ?? { cpu: 0, memory: 0 };
+      const entry = pipelines.get(pipeline) ?? {
+        name: pipeline,
+        cpuCores: 0,
+        memoryBytes: 0,
+        phases: [],
+      };
+      entry.cpuCores += usage.cpu;
+      entry.memoryBytes += usage.memory;
+      entry.phases.push({
+        name: phase,
+        cpuCores: usage.cpu,
+        memoryBytes: usage.memory,
+      });
+      pipelines.set(pipeline, entry);
+    }
+    return [...pipelines.values()].sort(
+      (a, b) =>
+        b.memoryBytes - a.memoryBytes ||
+        b.cpuCores - a.cpuCores ||
+        a.name.localeCompare(b.name),
+    );
   }
 
   public async getLongTermMetrics(
