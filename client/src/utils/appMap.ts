@@ -2,13 +2,13 @@
 // público, contenedores web y worker con sus pods, addons y tareas programadas)
 // y en qué estado está cada pieza, con un motivo que se muestra en palabras.
 // Usa solo la configuración de la app y la lista de pods que ya entrega la API.
-import { POSTGRES_ADDON_KIND, postgresServiceHost } from './postgresEnv'
+import { POSTGRES_ADDON_KIND, POSTGRES_PORT, postgresServiceHost } from './postgresEnv'
 
 export type MapStatus = 'ok' | 'progress' | 'problem' | 'neutral'
 // pestaña del detalle donde se revisa el problema
 export type MapAction = 'logs' | 'events'
 // claves de app.map.reasons.* en las traducciones
-export type PodReason = 'ready' | 'starting' | 'notReady' | 'pending' | 'crashLoop' | 'imagePull' | 'configError' | 'stopped'
+export type PodReason = 'ready' | 'starting' | 'notReady' | 'pending' | 'crashLoop' | 'oomKilled' | 'imagePull' | 'configError' | 'stopped'
   | 'noResources' | 'volumePending' | 'unschedulable'
 
 export interface WorkloadContainer {
@@ -18,6 +18,9 @@ export interface WorkloadContainer {
   ready?: boolean
   started?: boolean
   waitingReason?: string
+  // cómo terminó la vez anterior, si se reinició (OOMKilled = sin memoria)
+  lastTerminationReason?: string
+  lastExitCode?: number
 }
 
 export interface Workload {
@@ -45,6 +48,8 @@ export interface MapPod {
   // motivo de Kubernetes tal cual, para quien quiera buscarlo
   rawReason: string
   restarts: number
+  // el último reinicio fue porque se quedó sin memoria
+  lastRestartOutOfMemory: boolean
   startedAt: string
   action?: MapAction
 }
@@ -63,10 +68,23 @@ export interface MapAccess {
   status: MapStatus
 }
 
+// cómo conectarse a un addon de PostgreSQL (sin la contraseña)
+export interface PostgresConnectionInfo {
+  host: string
+  port: string
+  database: string
+  user: string
+  // URL de ejemplo con la contraseña como texto a reemplazar
+  url: string
+}
+
 export interface MapAddon {
   name: string
   kind: string
+  // nombre del recurso del addon (lo usan su estado y su respaldo)
+  resource: string
   host: string
+  connection: PostgresConnectionInfo | null
   // 'neutral' cuando no se pudo consultar su estado: se muestra solo la configuración
   status: MapStatus
   reason?: PodReason | 'noPods'
@@ -94,6 +112,8 @@ export type CronDescription =
 export interface AppMap {
   status: MapStatus
   problems: number
+  // mensaje del operador cuando no pudo instalar o actualizar la app
+  deployError: string
   // de dónde sale el código que corre: imagen o repositorio y rama
   source: { type: 'image' | 'git'; label: string }
   access: MapAccess | null
@@ -111,7 +131,13 @@ export function classifyPod(pod: Workload): Pick<MapPod, 'status' | 'reason' | '
   const waiting = containers.map((c) => c.waitingReason).filter((r): r is string => Boolean(r))
   const has = (set: Set<string>) => waiting.find((r) => set.has(r))
 
-  if (waiting.includes('CrashLoopBackOff')) return { status: 'problem', reason: 'crashLoop', rawReason: 'CrashLoopBackOff', action: 'logs' }
+  if (waiting.includes('CrashLoopBackOff')) {
+    // se reinicia en bucle porque se pasa del límite de memoria de su tamaño de pod
+    if (containers.some((c) => c.lastTerminationReason === 'OOMKilled')) {
+      return { status: 'problem', reason: 'oomKilled', rawReason: 'OOMKilled', action: 'events' }
+    }
+    return { status: 'problem', reason: 'crashLoop', rawReason: 'CrashLoopBackOff', action: 'logs' }
+  }
   const pull = has(IMAGE_PULL)
   if (pull) return { status: 'problem', reason: 'imagePull', rawReason: pull, action: 'events' }
   const config = has(CONFIG)
@@ -142,6 +168,7 @@ function toPod(app: string, pod: Workload): MapPod {
     name,
     shortName: name.startsWith(prefix) ? name.slice(prefix.length) : name,
     restarts: (pod.containers ?? []).reduce((sum, c) => sum + (c.restartCount ?? 0), 0),
+    lastRestartOutOfMemory: (pod.containers ?? []).some((c) => c.lastTerminationReason === 'OOMKilled'),
     startedAt: pod.startTime ?? pod.age ?? '',
     ...classifyPod(pod),
   }
@@ -205,6 +232,33 @@ function addonState(statuses: AddonStatus[] | null, resource: string): Pick<MapA
   return { status: pick.status, reason: pick.reason, rawReason: pick.rawReason, action: pick.action }
 }
 
+// Datos para conectarse a un addon de PostgreSQL. Sin usuario propio el addon
+// usa "postgres", y sin base, la que se llama como el usuario (así lo hace la
+// imagen oficial). La contraseña nunca se muestra: va como texto a reemplazar.
+function postgresConnection(definition: any, host: string): PostgresConnectionInfo {
+  const auth = definition?.spec?.postgres?.auth ?? {}
+  const user: string = auth.username || 'postgres'
+  const database: string = auth.database || user
+  return {
+    host,
+    port: POSTGRES_PORT,
+    database,
+    user,
+    url: `postgresql://${user}:<PASSWORD>@${host}:${POSTGRES_PORT}/${database}`,
+  }
+}
+
+// Mensaje del operador cuando no pudo instalar o actualizar la app (Helm). Sin
+// esto, una app que nunca llegó a crear sus pods solo se veía "sin pods".
+export function deployErrorOf(status: any): string {
+  for (const condition of status?.conditions ?? []) {
+    if ((condition?.type === 'ReleaseFailed' || condition?.type === 'Irreconcilable') && condition?.status === 'True') {
+      return String(condition.message || condition.reason || condition.type)
+    }
+  }
+  return ''
+}
+
 function workloadStatus(replicas: number, pods: MapPod[]): MapStatus {
   if (pods.some((p) => p.status === 'problem')) return 'problem'
   if (replicas === 0 && pods.length === 0) return 'neutral'
@@ -212,7 +266,7 @@ function workloadStatus(replicas: number, pods: MapPod[]): MapStatus {
   return ready >= replicas && ready > 0 ? 'ok' : 'progress'
 }
 
-export function buildAppMap(app: string, spec: any, workloads: Workload[], addonStatuses: AddonStatus[] | null = null): AppMap {
+export function buildAppMap(app: string, spec: any, workloads: Workload[], addonStatuses: AddonStatus[] | null = null, appStatus: any = null): AppMap {
   spec = spec ?? {}
   const result: MapWorkload[] = []
   for (const kind of ['web', 'worker'] as const) {
@@ -236,10 +290,14 @@ export function buildAppMap(app: string, spec: any, workloads: Workload[], addon
   const addons: MapAddon[] = (spec.addons ?? []).map((addon: any) => {
     const definition = Object.values(addon?.resourceDefinitions ?? {})[0] as any
     const resource: string = definition?.metadata?.name ?? ''
+    const isPostgres = addon?.kind === POSTGRES_ADDON_KIND && Boolean(resource)
+    const host = isPostgres ? postgresServiceHost(resource) : resource
     return {
       name: addon?.displayName || addon?.id || addon?.kind || resource,
       kind: addon?.kind ?? '',
-      host: addon?.kind === POSTGRES_ADDON_KIND && resource ? postgresServiceHost(resource) : resource,
+      resource,
+      host,
+      connection: isPostgres ? postgresConnection(definition, host) : null,
       ...addonState(addonStatuses, resource),
     }
   })
@@ -256,9 +314,11 @@ export function buildAppMap(app: string, spec: any, workloads: Workload[], addon
     ? { type: 'git' as const, label: `${repo.replace(/^.*[/:]([^/]+\/[^/]+?)(\.git)?$/, '$1')}${spec.branch ? ' · ' + spec.branch : ''}` }
     : { type: 'image' as const, label: [spec.image?.repository, spec.image?.tag].filter(Boolean).join(':') }
 
+  const deployError = deployErrorOf(appStatus)
   const problems = result.reduce((n, w) => n + w.pods.filter((p) => p.status === 'problem').length, 0)
     + addons.filter((a) => a.status === 'problem').length
+    + (deployError ? 1 : 0)
   const starting = result.some((w) => w.status === 'progress') || addons.some((a) => a.status === 'progress')
   const status: MapStatus = problems ? 'problem' : starting ? 'progress' : 'ok'
-  return { status, problems, source, access, workloads: result, addons, cronjobs }
+  return { status, problems, deployError, source, access, workloads: result, addons, cronjobs }
 }

@@ -36,7 +36,14 @@ test('a healthy app shows every piece working', () => {
   assert.equal(map.workloads.length, 1, 'a worker with no replicas is not shown')
   assert.deepEqual([map.workloads[0].ready, map.workloads[0].replicas, map.workloads[0].status], [2, 2, 'ok'])
   assert.equal(map.workloads[0].pods[0].shortName, 'web-7d9f-abcde')
-  assert.deepEqual(map.addons, [{ name: 'PostgreSQL', kind: 'KuberoAddonPostgres', host: 'backend-postgres', status: 'neutral' }])
+  assert.deepEqual(map.addons, [{
+    name: 'PostgreSQL',
+    kind: 'KuberoAddonPostgres',
+    resource: 'backend-postgres',
+    host: 'backend-postgres',
+    connection: { host: 'backend-postgres', port: '5432', database: 'postgres', user: 'postgres', url: 'postgresql://postgres:<PASSWORD>@backend-postgres:5432/postgres' },
+    status: 'neutral',
+  }])
   assert.deepEqual(map.cronjobs, [{ name: 'limpieza', schedule: '0 3 * * *', description: { kind: 'daily', time: '03:00' } }])
   assert.deepEqual(map.source, { type: 'image', label: 'ghcr.io/uct/backend:latest' })
 })
@@ -121,4 +128,60 @@ test('an app without ingress, addons or cronjobs, and with missing fields, still
   assert.deepEqual([map.addons, map.cronjobs], [[], []])
   assert.deepEqual([map.workloads[0].kind, map.workloads[0].status], ['web', 'progress'])
   assert.equal(buildAppMap('backend', undefined, []).workloads.length, 1)
+})
+
+test('a pod that crashes because it runs out of memory says so', () => {
+  const crashing = pod('a', {}, { ready: false, restartCount: 6, waitingReason: 'CrashLoopBackOff', lastTerminationReason: 'OOMKilled', lastExitCode: 137 })
+  assert.deepEqual(classifyPod(crashing), { status: 'problem', reason: 'oomKilled', rawReason: 'OOMKilled', action: 'events' })
+  // un CrashLoop por otro motivo sigue llevando a los registros
+  assert.equal(classifyPod(pod('a', {}, { ready: false, waitingReason: 'CrashLoopBackOff', lastTerminationReason: 'Error' })).reason, 'crashLoop')
+
+  // ya corriendo, pero el último reinicio fue por memoria: queda marcado
+  const map = buildAppMap('backend', spec({ web: { replicaCount: 1 } }), [
+    pod('backend-kuberoapp-web-7d9f-abcde', {}, { restartCount: 2, lastTerminationReason: 'OOMKilled' }),
+  ])
+  const [running] = map.workloads[0].pods
+  assert.equal(running.status, 'ok')
+  assert.equal(running.lastRestartOutOfMemory, true)
+})
+
+test('the operator error is shown when the app could not be deployed', () => {
+  const status = {
+    conditions: [
+      { type: 'Initialized', status: 'True' },
+      { type: 'ReleaseFailed', status: 'True', reason: 'InstallError', message: 'failed to install release: cannot unmarshal bool into Go struct field ObjectMeta.metadata.annotations of type string' },
+    ],
+  }
+  const map = buildAppMap('backend', spec(), [], null, status)
+  assert.match(map.deployError, /cannot unmarshal bool/)
+  assert.equal(map.status, 'problem')
+  assert.ok(map.problems >= 1)
+
+  // ya desplegada: sin error
+  const ok = buildAppMap('backend', spec(), [], null, { conditions: [{ type: 'Deployed', status: 'True' }] })
+  assert.equal(ok.deployError, '')
+})
+
+test('postgres add-ons show how to connect, without the password', () => {
+  const withUser = spec({
+    addons: [{ id: 'postgresql', kind: 'KuberoAddonPostgres', resourceDefinitions: { KuberoAddonPostgres: {
+      metadata: { name: 'backend-postgres' },
+      spec: { postgres: { auth: { username: 'foodcart', password: 'secreta', database: 'foodcart_db' } } },
+    } } }],
+  })
+  const [addon] = buildAppMap('backend', withUser, []).addons
+  assert.equal(addon.resource, 'backend-postgres')
+  assert.deepEqual(addon.connection, {
+    host: 'backend-postgres',
+    port: '5432',
+    database: 'foodcart_db',
+    user: 'foodcart',
+    url: 'postgresql://foodcart:<PASSWORD>@backend-postgres:5432/foodcart_db',
+  })
+  assert.doesNotMatch(JSON.stringify(addon), /secreta/)
+
+  // sin usuario propio: postgres, y la base se llama como el usuario
+  const [plain] = buildAppMap('backend', spec(), []).addons
+  assert.equal(plain.connection.user, 'postgres')
+  assert.equal(plain.connection.database, 'postgres')
 })
