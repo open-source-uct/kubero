@@ -43,6 +43,7 @@ import {
   V1Job,
   V1Secret,
   V1PersistentVolumeClaim,
+  V1Status,
 } from '@kubernetes/client-node';
 import { WebSocket } from 'ws';
 import { PassThrough, Writable } from 'stream';
@@ -1232,6 +1233,55 @@ export class KubernetesService {
       true,
     );
     return ws;
+  }
+
+  // Ejecuta un comando fijo, sin terminal, y entrega su salida en `stdout`.
+  // Resuelve con el resultado que informa Kubernetes al terminar ("Success" o
+  // "Failure"); si la conexión se cierra sin ese aviso, como un fallo.
+  public async execCommand(
+    namespace: string,
+    podName: string,
+    containerName: string,
+    command: string[],
+    stdout: Writable,
+    stderr: Writable,
+    context?: string,
+  ): Promise<V1Status> {
+    const { exec } = this.clientsForContext(context);
+    return new Promise<V1Status>((resolve, reject) => {
+      let settled = false;
+      const finish = (status: V1Status) => {
+        if (settled) return;
+        settled = true;
+        resolve(status);
+      };
+      exec
+        .exec(
+          namespace,
+          podName,
+          containerName,
+          command,
+          stdout,
+          stderr,
+          null,
+          false,
+          finish,
+        )
+        .then((ws) => {
+          ws.on('error', (error) => {
+            if (!settled) {
+              settled = true;
+              reject(error);
+            }
+          });
+          ws.on('close', () =>
+            finish({
+              status: 'Failure',
+              message: 'La conexión con el contenedor se cerró sin terminar',
+            }),
+          );
+        }, reject);
+    });
   }
 
   public async getKuberoConfig(namespace: string) {

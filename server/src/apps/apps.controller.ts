@@ -13,7 +13,9 @@ import {
   UseGuards,
   Request,
   Query,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { AppsService } from './apps.service';
 import { IUser } from '../auth/auth.interface';
 import {
@@ -382,6 +384,75 @@ export class AppsController {
       app,
       req.user.userGroups,
     );
+  }
+
+  // Descarga un respaldo (pg_dump, en SQL) de la base de un addon de
+  // PostgreSQL. Lo puede pedir quien puede editar la app; que sea de un equipo
+  // del usuario lo revisa backupPostgresAddon con getContext. Es GET para que
+  // el navegador lo descargue directo, con la sesión de la cookie.
+  @Get('/:pipeline/:phase/:app/addons/:addon/backup')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @Permissions('app:write')
+  @ApiOperation({ summary: 'Download a pg_dump of a PostgreSQL add-on' })
+  @ApiForbiddenResponse({
+    description: 'Error: Unauthorized',
+    type: OKDTO,
+    isArray: false,
+  })
+  @ApiBearerAuth('bearerAuth')
+  async backupAddon(
+    @Param('pipeline') pipeline: string,
+    @Param('phase') phase: string,
+    @Param('app') app: string,
+    @Param('addon') addon: string,
+    @Request() req: any,
+    @Res() res: Response,
+  ) {
+    const user: IUser = {
+      id: req.user.userId,
+      strategy: req.user.strategy,
+      username: req.user.username,
+    };
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const filename = `${addon}-${stamp}.sql`.replace(/[^A-Za-z0-9._-]/g, '');
+    let started = false;
+    try {
+      await this.appsService.backupPostgresAddon(
+        pipeline,
+        phase,
+        app,
+        addon,
+        user,
+        req.user.userGroups,
+        res,
+        () => {
+          started = true;
+          res.status(200);
+          res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+          res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${filename}"`,
+          );
+          res.setHeader('Cache-Control', 'no-store');
+        },
+      );
+      res.end();
+    } catch (error) {
+      // ya se enviaron datos: un respaldo a medias no debe parecer completo
+      if (started) {
+        res.destroy();
+        return;
+      }
+      const status =
+        error instanceof HttpException
+          ? error.getStatus()
+          : HttpStatus.INTERNAL_SERVER_ERROR;
+      const message =
+        error instanceof HttpException
+          ? error.message
+          : 'No se pudo generar el respaldo de la base de datos.';
+      res.status(status).json({ statusCode: status, message });
+    }
   }
 
   @Post('/:pipeline/:phase/:app/console')

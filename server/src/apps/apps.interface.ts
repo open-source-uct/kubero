@@ -194,5 +194,9 @@ export interface WorkloadContainer {
   started?: boolean;
   // motivo por el que el contenedor no está corriendo (ej. CrashLoopBackOff)
   waitingReason?: string;
+  // cómo terminó la vez anterior, si se reinició (ej. OOMKilled, Error)
+  lastTerminationReason?: string;
+  lastExitCode?: number;
+  lastTerminatedAt?: Date;
   age: Date | undefined;
 }
