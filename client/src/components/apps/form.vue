@@ -1098,6 +1098,7 @@
 <script lang="ts">
 import { joinCommand, splitCommand } from "../../utils/commandLine";
 import { mergeDefaults } from "../../utils/mergeDefaults";
+import { useAvailableStorageClass } from "../../utils/storageClass";
 import axios from "axios";
 import formValidationMixin from "../../composables/formValidationMixin";
 import { advancedAppFields } from "../../validation/advancedApps";
@@ -1699,7 +1700,10 @@ export default defineComponent({
     },
     async getDomains() {
       return axios.get("/api/kubernetes/domains").then((response) => {
-        this.takenDomains = this.whiteListDomains(response.data);
+        // Al editar se excluye el dominio propio de la app (lo hace loadApp).
+        // Al crear no hay dominio propio: excluir el dominio inicial (el del
+        // pipeline) dejaba pasar un dominio que ya usa otra app.
+        this.takenDomains = this.app === "new" ? response.data : this.whiteListDomains(response.data);
       });
     },
     checkDomainAvailability(domain: string) {
@@ -1727,6 +1731,10 @@ export default defineComponent({
     async loadTemplate(template: string) {
       return axios.get("/api/templates/" + template).then((response) => {
         this.name = response.data.name;
+        // Al escribir el nombre, el dominio pasa a ser nombre.dominio-del-pipeline;
+        // con el nombre de la plantilla eso no ocurría y la app pedía el dominio
+        // del pipeline solo (en la U, inf.uct.cl, que ya es de otra app).
+        this.changeName(this.name);
         this.containerPort = response.data.image.containerPort;
         this.deploymentstrategy = response.data.deploymentstrategy;
 
@@ -1761,7 +1769,10 @@ export default defineComponent({
         const volumeList = Array.isArray(volumes)
           ? volumes
           : volumes && typeof volumes === "object" ? [volumes] : [];
-        this.extraVolumes = volumeList.map((volume: any) =>
+        // Si la plantilla pide una clase de almacenamiento que el clúster no
+        // tiene (casi siempre "standard"; en la U no existe), el disco nunca se
+        // crea: se usa la del clúster, también en los addons de la plantilla.
+        this.extraVolumes = useAvailableStorageClass(volumeList.map((volume: any) =>
           mergeDefaults(
             {
               name: "",
@@ -1774,9 +1785,9 @@ export default defineComponent({
             },
             volume
           )
-        );
+        ), this.storageclasses);
         this.cronjobs = response.data.cronjobs ?? [];
-        this.addons = response.data.addons ?? [];
+        this.addons = useAvailableStorageClass(response.data.addons ?? [], this.storageclasses);
 
         // Antes se miraba si el formulario tenía comprobación de estado (siempre)
         // en vez de si la traía la plantilla: con una plantilla sin
