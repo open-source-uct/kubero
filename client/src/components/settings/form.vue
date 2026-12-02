@@ -58,6 +58,7 @@ import formValidationMixin from "../../composables/formValidationMixin";
 import { settingsFields } from "../../validation/settings";
 import type { ValidationFieldDefinition } from "../../composables/useFormValidation";
 import { handledApiErrorConfig, notifyApiError } from '../../utils/apiFeedback'
+import { mergeDefaults } from '../../utils/mergeDefaults'
 import { defineComponent } from "vue";
 import FormGeneral from "./form-general.vue";
 import FormDeployment from "./form-deployment.vue";
@@ -499,6 +500,13 @@ export default defineComponent({
       );
 
       const payload = { ...self.settings, secrets: { ...self.settings.secrets } as Partial<Secrets> };
+      // el server rechaza un namespace vacío (debe ser un nombre válido): si no
+      // hay uno configurado, no se envía y se mantiene el que use el server
+      if (!payload.settings?.kubero?.namespace) {
+        const kubero: Partial<typeof payload.settings.kubero> = { ...payload.settings.kubero };
+        delete kubero.namespace;
+        payload.settings = { ...payload.settings, kubero } as typeof payload.settings;
+      }
       for (const key of Object.keys(payload.secrets) as (keyof Secrets)[]) {
         if (self.secretPresent[key] && !payload.secrets[key] && !key.endsWith('_BASEURL') && !key.endsWith('_USERNAME')) payload.secrets[key] = self.configuredSecrets[key];
       }
@@ -513,7 +521,20 @@ export default defineComponent({
       axios
         .get(`/api/config`)
         .then((response) => {
-          self.settings = response.data;
+          // La configuración guardada puede no traer todas las secciones (en
+          // la U faltan `auth`, `auditLogs` y `buildPacks`): la vista se caía
+          // al leer una de ellas y dejaba de responder. Se completa solo la
+          // parte que dibuja el formulario (settings.kubero); el resto queda
+          // como llegó, para no escribir al guardar valores que no existían.
+          const data = response.data ?? {};
+          self.settings = {
+            ...data,
+            secrets: data.secrets ?? self.settings.secrets,
+            settings: {
+              ...data.settings,
+              kubero: mergeDefaults(self.settings.settings.kubero, data.settings?.kubero),
+            },
+          };
           self.configuredSecrets = response.data.secrets || {};
           self.secretPresent = Object.fromEntries(Object.entries(response.data.secrets || {}).map(([key, value]) => [key, !!value]));
         })

@@ -1097,6 +1097,7 @@
 
 <script lang="ts">
 import { joinCommand, splitCommand } from "../../utils/commandLine";
+import { mergeDefaults } from "../../utils/mergeDefaults";
 import axios from "axios";
 import formValidationMixin from "../../composables/formValidationMixin";
 import { advancedAppFields } from "../../validation/advancedApps";
@@ -1732,7 +1733,16 @@ export default defineComponent({
         this.docker.image = response.data.image.repository;
         this.docker.tag = response.data.image.tag;
 
-        this.envVars = response.data.envVars;
+        // una plantilla puede no traer alguna de estas listas. PORT y PROC_TYPE
+        // las define Kubero (#231): si la plantilla las trae con el mismo valor
+        // que pondría Kubero se quitan, en vez de bloquear el formulario.
+        const setByKubero: Record<string, string> = {
+          PORT: String(this.containerPort),
+          PROC_TYPE: "web",
+        };
+        this.envVars = (response.data.envVars ?? []).filter(
+          (envVar: EnvVar) => setByKubero[envVar?.name] !== String(envVar?.value)
+        );
         if (
           response.data.serviceAccount &&
           response.data.serviceAccount.annotations
@@ -1744,21 +1754,54 @@ export default defineComponent({
             value: value as string,
           }));
         }
-        this.extraVolumes = response.data.extraVolumes;
-        this.cronjobs = response.data.cronjobs;
-        this.addons = response.data.addons;
+        // alguna plantilla trae un solo volumen como objeto y no como lista, o
+        // un volumen sin modo de acceso: se completa con lo que espera el
+        // formulario (sin clase de almacenamiento, la primera del clúster)
+        const volumes = response.data.extraVolumes;
+        const volumeList = Array.isArray(volumes)
+          ? volumes
+          : volumes && typeof volumes === "object" ? [volumes] : [];
+        this.extraVolumes = volumeList.map((volume: any) =>
+          mergeDefaults(
+            {
+              name: "",
+              emptyDir: false,
+              storageClass: this.storageclasses[0] ?? "",
+              size: "1Gi",
+              accessMode: "ReadWriteOnce",
+              accessModes: ["ReadWriteOnce"],
+              mountPath: "",
+            },
+            volume
+          )
+        );
+        this.cronjobs = response.data.cronjobs ?? [];
+        this.addons = response.data.addons ?? [];
 
-        if (this.healthcheck) {
-          this.healthcheck = response.data.healthcheck;
-        }
+        // Antes se miraba si el formulario tenía comprobación de estado (siempre)
+        // en vez de si la traía la plantilla: con una plantilla sin
+        // `healthcheck` (ninguna de las de Kubero la trae) quedaba undefined,
+        // las validaciones fallaban y el botón Crear no se habilitaba.
+        this.healthcheck = mergeDefaults(this.healthcheck, response.data.healthcheck);
 
+        // Las plantillas traen solo lo que cambian (p. ej. readOnlyRootFilesystem):
+        // se combina con la configuración por defecto en vez de reemplazarla,
+        // o se perdían el usuario y el grupo y el formulario no dejaba guardar.
         if (response.data.image.build) {
-          //console.log("buildpack build", response.data.image.build);
-          this.buildpack.build = response.data.image.build;
+          this.buildpack.build = mergeDefaults(this.buildpack.build, response.data.image.build);
         }
 
         if (response.data.image.run) {
-          this.buildpack.run = response.data.image.run;
+          this.buildpack.run = mergeDefaults(this.buildpack.run, response.data.image.run);
+        }
+
+        // Casi ninguna plantilla dice si su imagen puede correr con la raíz en
+        // solo lectura (157 de 172), y muchas no pueden: pgAdmin, phpMyAdmin,
+        // n8n... se caen al arrancar con "Read-only file system". Si la
+        // plantilla no lo indica, se crea con la raíz escribible; si lo indica,
+        // se respeta. El resto de la seguridad queda igual.
+        if (response.data.image.run?.securityContext?.readOnlyRootFilesystem === undefined) {
+          this.buildpack.run.securityContext.readOnlyRootFilesystem = false;
         }
 
         // Open Panel if there is some data to show
